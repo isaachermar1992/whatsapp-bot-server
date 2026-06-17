@@ -22,6 +22,7 @@ const defaultBotConfig = {
   enabled: true,
   model: "gpt-4o",
   temperature: 0.7,
+  responseSpeed: "normal",
   systemPrompt: process.env.BOT_SYSTEM_PROMPT || "Eres un asistente virtual amable y profesional de una empresa mexicana. Responde de manera clara, concisa y en español. Si no sabes algo, dilo honestamente. Usa emojis moderadamente.",
   welcomeMessage: process.env.BOT_WELCOME_MESSAGE || "¡Hola! 👋 Soy un asistente virtual. ¿En qué puedo ayudarte?",
 };
@@ -165,6 +166,29 @@ async function callOpenAIWithRetry(activeClient, params, maxRetries = 2) {
       await sleep(delay);
     }
   }
+}
+
+function calculateTypingDelay(session, text) {
+  const speed = session.botConfig.responseSpeed || "normal";
+  if (speed === "instant") return 0;
+  const charCount = (text || "").length;
+  const baseDelays = { fast: 500, normal: 1500, slow: 3000 };
+  const perCharDelays = { fast: 30, normal: 80, slow: 180 };
+  const base = baseDelays[speed] ?? 1500;
+  const perChar = perCharDelays[speed] ?? 80;
+  const delay = base + charCount * perChar;
+  const maxDelays = { fast: 4000, normal: 12000, slow: 25000 };
+  return Math.min(delay, maxDelays[speed] ?? 12000);
+}
+
+async function simulateTyping(session, sock, sender, text) {
+  const delay = calculateTypingDelay(session, text);
+  if (delay <= 0) return;
+  try {
+    await sock.sendPresenceUpdate("composing", sender);
+    console.log(`[TYPING][${session.authDir}] Simulating typing for ${delay}ms (${session.botConfig.responseSpeed})`);
+    await sleep(delay);
+  } catch (_) {}
 }
 
 async function getAIResponse(session, sender, message) {
@@ -558,7 +582,6 @@ async function startWhatsApp(sessionId) {
         const hasApiKey = session.botConfig.apiKey || openai.apiKey;
         if (session.botConfig.enabled && hasApiKey) {
           try { await sock.readMessages([msg.key]); } catch (_) {}
-          try { await sock.sendPresenceUpdate("composing", sender); } catch (_) {}
 
           console.log(`[MSG][${sessionId}] Bot habilitado, generando respuesta...`);
 
@@ -570,9 +593,9 @@ async function startWhatsApp(sessionId) {
             reply = "Lo siento, ocurrió un error procesando tu mensaje.";
           }
 
-          try { await sock.sendPresenceUpdate("paused", sender); } catch (_) {}
-
           if (reply && session.sock === sock && session.isConnected) {
+            await simulateTyping(session, sock, sender, reply);
+            try { await sock.sendPresenceUpdate("paused", sender); } catch (_) {}
             try {
               await sock.sendMessage(sender, { text: reply });
               console.log(`[MSG][${sessionId}] ✅ Respuesta enviada a`, sender.split("@")[0]);
@@ -728,6 +751,7 @@ app.post("/bot/config", (req, res) => {
   if (typeof welcomeMessage === "string") session.botConfig.welcomeMessage = welcomeMessage;
   if (model) session.botConfig.model = model;
   if (typeof temperature === "number") session.botConfig.temperature = temperature;
+  if (req.body.responseSpeed) session.botConfig.responseSpeed = req.body.responseSpeed;
   if (typeof apiKey === "string" && apiKey.trim()) session.botConfig.apiKey = apiKey.trim();
   if (Array.isArray(disabledContacts)) {
     const previousContacts = Array.from(session.disabledContacts);
@@ -1023,3 +1047,4 @@ app.listen(PORT, () => {
     }
   }, 300000);
 });
+
