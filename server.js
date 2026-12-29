@@ -36,7 +36,69 @@ const MAX_HISTORY = 15;
 const MAX_QR_ATTEMPTS = 5;
 const MAX_PROCESSED_MESSAGES = 500;
 const CLEANUP_THRESHOLD = 300;
-const DISABLED_CONTACTS_FILE = "./disabled_contacts.json";
+// ── Almacenamiento persistente ──
+// El sistema de archivos de Railway es EFIMERO: en cada despliegue o reinicio
+// se borra todo lo que no este en un Volumen montado. Guardamos credenciales,
+// contactos deshabilitados y registro de sesiones en DATA_DIR (montar un
+// Volumen de Railway en /data) para que las sesiones sobrevivan a los reinicios.
+const DATA_DIR = process.env.DATA_DIR || (fs.existsSync("/data") ? "/data" : ".");
+if (!fs.existsSync(DATA_DIR)) {
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
+}
+const DISABLED_CONTACTS_FILE = DATA_DIR + "/disabled_contacts.json";
+const SESSIONS_REGISTRY_FILE = DATA_DIR + "/sessions.json";
+
+function loadSessionRegistry() {
+  try {
+    if (fs.existsSync(SESSIONS_REGISTRY_FILE)) {
+      const data = JSON.parse(fs.readFileSync(SESSIONS_REGISTRY_FILE, "utf8"));
+      if (Array.isArray(data) && data.length > 0) return data;
+    }
+  } catch (e) {
+    console.error("[PERSIST] Error cargando registro de sesiones:", e.message);
+  }
+  return ["default"];
+}
+
+function saveSessionToRegistry(sessionId) {
+  try {
+    const list = loadSessionRegistry();
+    if (!list.includes(sessionId)) {
+      list.push(sessionId);
+      fs.writeFileSync(SESSIONS_REGISTRY_FILE, JSON.stringify(list, null, 2));
+      console.log(`[PERSIST] Sesion ${sessionId} agregada al registro (${list.length} total)`);
+    }
+  } catch (e) {
+    console.error("[PERSIST] Error guardando registro de sesiones:", e.message);
+  }
+}
+
+function removeSessionFromRegistry(sessionId) {
+  try {
+    const list = loadSessionRegistry().filter((id) => id !== sessionId);
+    fs.writeFileSync(SESSIONS_REGISTRY_FILE, JSON.stringify(list, null, 2));
+    console.log(`[PERSIST] Sesion ${sessionId} eliminada del registro`);
+  } catch (e) {
+    console.error("[PERSIST] Error actualizando registro de sesiones:", e.message);
+  }
+}
+
+// ── Registro de eventos (para diagnosticar desconexiones) ──
+const EVENTS_LOG_FILE = DATA_DIR + "/events_log.json";
+function appendEventLog(sessionId, event, detail) {
+  try {
+    let events = [];
+    if (fs.existsSync(EVENTS_LOG_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(EVENTS_LOG_FILE, "utf8"));
+      if (Array.isArray(parsed)) events = parsed;
+    }
+    events.push({ t: new Date().toISOString(), sessionId, event, detail: detail || "" });
+    if (events.length > 100) events = events.slice(-100);
+    fs.writeFileSync(EVENTS_LOG_FILE, JSON.stringify(events, null, 2));
+  } catch (e) {
+    // no bloquear el flujo por un error de log
+  }
+}
 
 function loadDisabledContactsFromFile() {
   try {
@@ -97,7 +159,7 @@ function getSession(sessionId) {
       processedMessages: new Set(),
       botConfig: { ...defaultBotConfig },
       disabledContacts: new Set(),
-      authDir: `./auth_info_${sessionId}`,
+      authDir: `${DATA_DIR}/auth_info_${sessionId}`,
     });
     restoreDisabledContactsForSession(sessionId, sessions.get(sessionId));
   }
@@ -358,6 +420,7 @@ async function startWhatsApp(sessionId) {
 
         if (session.qrAttempts > MAX_QR_ATTEMPTS) {
           console.log(`[SERVER][${sessionId}] Demasiados QR sin escanear, deteniendo sesion`);
+          appendEventLog(sessionId, "qr_exhausted", `attempts=${session.qrAttempts}`);
           destroySocket(session);
           session.isStarting = false;
           session.reconnectLocked = false;
@@ -377,6 +440,7 @@ async function startWhatsApp(sessionId) {
 
       if (connection === "open") {
         console.log(`[SERVER][${sessionId}] ✅ CONECTADO a WhatsApp!`);
+        appendEventLog(sessionId, "connected", `usuario=${sock.user?.id || "desconocido"}`);
         session.isConnected = true;
         session.isStarting = false;
         session.currentQR = null;
@@ -394,6 +458,7 @@ async function startWhatsApp(sessionId) {
         const code = lastDisconnect?.error?.output?.statusCode;
         const reason = lastDisconnect?.error?.output?.payload?.message || "unknown";
         console.log(`[SERVER][${sessionId}] Conexion cerrada - codigo:`, code, "razon:", reason);
+        appendEventLog(sessionId, "disconnect", `codigo=${code} razon=${reason} intento=${session.reconnectAttempts}`);
 
         if (session.manualDisconnect) {
           console.log(`[SERVER][${sessionId}] Desconexion manual, NO reconectando`);
@@ -681,6 +746,7 @@ app.post("/session/create", async (req, res) => {
     return res.status(429).json({ error: `Límite de ${MAX_SESSIONS} sesiones simultáneas alcanzado. Elimina una sesión antes de crear otra.`, maxSessions: MAX_SESSIONS, currentSessions: sessions.size });
   }
   const session = getSession(sessionId);
+  saveSessionToRegistry(sessionId);
   if (!session.isConnected && !session.isStarting) {
     startWhatsApp(sessionId);
   }
@@ -972,6 +1038,48 @@ app.get("/test-ai", async (req, res) => {
   }
 });
 
+app.get("/debug", (req, res) => {
+  let files = [];
+  try {
+    if (fs.existsSync(DATA_DIR)) {
+      files = fs.readdirSync(DATA_DIR).slice(0, 60).map((f) => {
+        try {
+          const st = fs.statSync(DATA_DIR + "/" + f);
+          return { name: f, isDir: st.isDirectory(), size: st.size, modified: st.mtime.toISOString() };
+        } catch (_) { return { name: f, error: true }; }
+      });
+    }
+  } catch (e) {
+    files = [{ error: e.message }];
+  }
+  let events = [];
+  try {
+    if (fs.existsSync(EVENTS_LOG_FILE)) events = JSON.parse(fs.readFileSync(EVENTS_LOG_FILE, "utf8")).slice(-40);
+  } catch (_) {}
+  const sessionStates = {};
+  for (const [sid, s] of sessions.entries()) {
+    sessionStates[sid] = {
+      connected: s.isConnected,
+      isStarting: s.isStarting,
+      reconnectLocked: s.reconnectLocked,
+      reconnectAttempts: s.reconnectAttempts,
+      qrAttempts: s.qrAttempts,
+      hasAuthDir: fs.existsSync(s.authDir),
+      authFiles: (() => { try { return fs.existsSync(s.authDir) ? fs.readdirSync(s.authDir).length : 0; } catch (_) { return -1; } })(),
+    };
+  }
+  res.json({
+    dataDir: DATA_DIR,
+    dataDirExists: fs.existsSync(DATA_DIR),
+    isPersistentVolume: fs.existsSync("/data"),
+    files,
+    sessions: sessionStates,
+    recentEvents: events,
+    uptimeSec: Math.round(process.uptime()),
+    memoryMB: Math.round(process.memoryUsage().rss / 1024 / 1024),
+  });
+});
+
 app.get("/logs", (req, res) => {
   const sessionId = getSessionId(req);
   const session = getSession(sessionId);
@@ -1020,6 +1128,7 @@ app.delete("/session/:sessionId", async (req, res) => {
   destroySocket(session);
   clearAuthState(session);
   sessions.delete(sessionId);
+  removeSessionFromRegistry(sessionId);
   res.json({ ok: true, sessionId, message: "Sesión eliminada" });
 });
 
@@ -1029,7 +1138,12 @@ app.listen(PORT, () => {
   console.log("[SERVER] OpenAI API key:", openai.apiKey ? "configurada ✅" : "NO configurada ❌");
   console.log(`[SERVER] Multi-session mode enabled (max ${MAX_SESSIONS} sessions)`);
   console.log(`[SERVER] Memory: ${Math.round(process.memoryUsage().heapUsed / 1024 / 1024)}MB used`);
-  startWhatsApp("default");
+  const savedSessions = loadSessionRegistry();
+  appendEventLog("server", "boot", `restaurando ${savedSessions.length} sesiones`);
+  console.log(`[SERVER] Restaurando ${savedSessions.length} sesion(es) guardadas: ${savedSessions.join(", ")}`);
+  for (const sid of savedSessions.slice(0, MAX_SESSIONS)) {
+    startWhatsApp(sid);
+  }
 
   setInterval(() => {
     const mem = process.memoryUsage();
@@ -1047,4 +1161,3 @@ app.listen(PORT, () => {
     }
   }, 300000);
 });
-
