@@ -100,6 +100,26 @@ function appendEventLog(sessionId, event, detail) {
   }
 }
 
+// ── Blindaje contra crashes del proceso ──
+// Una promesa rechazada no controlada (típico de Baileys) o una excepción
+// imprevista ANTES mataban el proceso completo y todas las sesiones. Ahora se
+// registran y el proceso sigue vivo; Railway solo reinicia si de verdad cuelga.
+process.on("unhandledRejection", (reason) => {
+  const msg = reason instanceof Error ? `${reason.message}` : String(reason);
+  console.error("[CRASH-GUARD] Promesa rechazada no controlada (proceso sigue vivo):", msg);
+  try { appendEventLog("server", "unhandledRejection", msg.slice(0, 200)); } catch (_) {}
+});
+process.on("uncaughtException", (err) => {
+  const msg = err && err.message ? err.message : String(err);
+  console.error("[CRASH-GUARD] Excepción no controlada (proceso sigue vivo):", msg);
+  try { appendEventLog("server", "uncaughtException", msg.slice(0, 200)); } catch (_) {}
+});
+process.on("SIGTERM", () => {
+  console.error("[SERVER] SIGTERM recibido (Railway apagando/reiniciando)");
+  try { appendEventLog("server", "sigterm", "railway stop/restart"); } catch (_) {}
+  process.exit(0);
+});
+
 function loadDisabledContactsFromFile() {
   try {
     if (fs.existsSync(DISABLED_CONTACTS_FILE)) {
@@ -1147,7 +1167,20 @@ app.listen(PORT, () => {
 
   setInterval(() => {
     const mem = process.memoryUsage();
-    console.log(`[SERVER] Memory: heap=${Math.round(mem.heapUsed / 1024 / 1024)}MB rss=${Math.round(mem.rss / 1024 / 1024)}MB sessions=${sessions.size}/${MAX_SESSIONS}`);
+    const rssMB = Math.round(mem.rss / 1024 / 1024);
+    console.log(`[SERVER] Memory: heap=${Math.round(mem.heapUsed / 1024 / 1024)}MB rss=${rssMB}MB sessions=${sessions.size}/${MAX_SESSIONS}`);
+    // Vigilante de memoria: si nos acercamos al límite del contenedor (OOM),
+    // recortamos historial y memoria de mensajes procesados de emergencia.
+    if (rssMB > 420) {
+      console.warn(`[SERVER][WATCHDOG] Memoria alta (${rssMB}MB), recortando de emergencia`);
+      try { appendEventLog("server", "memory_pressure", `rss=${rssMB}MB`); } catch (_) {}
+      for (const [sid, s] of sessions.entries()) {
+        for (const [key, history] of s.conversationHistory.entries()) {
+          if (history.length > 4) s.conversationHistory.set(key, history.slice(-4));
+        }
+        if (s.processedMessages.size > 100) s.processedMessages.clear();
+      }
+    }
     for (const [sid, s] of sessions.entries()) {
       if (s.conversationHistory.size > 50) {
         const entries = Array.from(s.conversationHistory.entries());
